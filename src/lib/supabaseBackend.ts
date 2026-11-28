@@ -1,4 +1,4 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import { createClient, type RealtimeChannel, type SupabaseClient } from '@supabase/supabase-js'
 import { nanoid } from 'nanoid'
 import { resizeImage } from './image'
 import type { Backend, Member, Message, Room, RoomConnection, RoomEvent, Token } from './types'
@@ -29,6 +29,80 @@ export function createSupabaseBackend(url: string, anonKey: string): Backend {
       throw e
     }))
 
+  /**
+   * One realtime channel per room, shared by every connection to it. React's StrictMode
+   * (and fast remounts) would otherwise close a channel while a new one with the same
+   * topic is joining, leaving the new one dead.
+   */
+  interface SharedChannel {
+    listeners: Set<(e: RoomEvent) => void>
+    ready: Promise<RealtimeChannel>
+    closeTimer: ReturnType<typeof setTimeout> | null
+  }
+  const channels = new Map<string, SharedChannel>()
+
+  function acquireChannel(roomId: string): SharedChannel {
+    const existing = channels.get(roomId)
+    if (existing) {
+      if (existing.closeTimer) clearTimeout(existing.closeTimer)
+      existing.closeTimer = null
+      return existing
+    }
+    const listeners = new Set<(e: RoomEvent) => void>()
+    const emit = (e: RoomEvent) => listeners.forEach((l) => l(e))
+    const filter = `room_id=eq.${roomId}`
+    // Subscribe only after the session is restored, so the channel joins as the signed-in
+    // user; otherwise the database rules would hide every change from it.
+    const ready = userId().then(async () => {
+      const { data } = await sb.auth.getSession()
+      if (data.session) await sb.realtime.setAuth(data.session.access_token)
+      return sb
+        .channel(`room:${roomId}`, { config: { broadcast: { self: false } } })
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` }, (p) =>
+          emit({ type: 'room', room: p.new as Room }),
+        )
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'members', filter }, (p) => {
+          if (p.eventType !== 'DELETE') emit({ type: 'member', member: p.new as Member })
+        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'tokens', filter }, (p) =>
+          emit({ type: 'token', token: p.new as Token }),
+        )
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'tokens', filter }, (p) =>
+          emit({ type: 'token', token: p.new as Token }),
+        )
+        // DELETE events can't be filtered by column; they only carry the id.
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'tokens' }, (p) => {
+          const id = (p.old as { id?: string }).id
+          if (id) emit({ type: 'tokenDelete', id })
+        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter }, (p) =>
+          emit({ type: 'message', message: p.new as Message }),
+        )
+        .on('broadcast', { event: 'move' }, ({ payload }) =>
+          emit({ type: 'tokenMove', id: payload.id, x: payload.x, y: payload.y }),
+        )
+        // Sent by the GM when a token is hidden or deleted, because players stop
+        // receiving database events for rows they are no longer allowed to read.
+        .on('broadcast', { event: 'gone' }, ({ payload }) => emit({ type: 'tokenDelete', id: payload.id }))
+        .subscribe()
+    })
+    const shared: SharedChannel = { listeners, ready, closeTimer: null }
+    channels.set(roomId, shared)
+    return shared
+  }
+
+  function releaseChannel(roomId: string, listener: (e: RoomEvent) => void) {
+    const shared = channels.get(roomId)
+    if (!shared) return
+    shared.listeners.delete(listener)
+    if (shared.listeners.size > 0 || shared.closeTimer) return
+    shared.closeTimer = setTimeout(() => {
+      if (shared.listeners.size > 0) return
+      channels.delete(roomId)
+      shared.ready.then((ch) => sb.removeChannel(ch))
+    }, 2000)
+  }
+
   return {
     mode: 'supabase',
     userId,
@@ -51,38 +125,10 @@ export function createSupabaseBackend(url: string, anonKey: string): Backend {
       return ((data as Room[]) ?? [])[0] ?? null
     },
     connect(roomId, onEvent): RoomConnection {
-      const filter = `room_id=eq.${roomId}`
-      const channel = sb
-        .channel(`room:${roomId}`, { config: { broadcast: { self: false } } })
-        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` }, (p) =>
-          onEvent({ type: 'room', room: p.new as Room }),
-        )
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'members', filter }, (p) => {
-          if (p.eventType !== 'DELETE') onEvent({ type: 'member', member: p.new as Member })
-        })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'tokens', filter }, (p) =>
-          onEvent({ type: 'token', token: p.new as Token }),
-        )
-        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'tokens', filter }, (p) =>
-          onEvent({ type: 'token', token: p.new as Token }),
-        )
-        // DELETE events can't be filtered by column; they only carry the id.
-        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'tokens' }, (p) => {
-          const id = (p.old as { id?: string }).id
-          if (id) onEvent({ type: 'tokenDelete', id })
-        })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter }, (p) =>
-          onEvent({ type: 'message', message: p.new as Message }),
-        )
-        .on('broadcast', { event: 'move' }, ({ payload }) =>
-          onEvent({ type: 'tokenMove', id: payload.id, x: payload.x, y: payload.y }),
-        )
-        // Sent by the GM when a token is hidden or deleted, because players stop
-        // receiving database events for rows they are no longer allowed to read.
-        .on('broadcast', { event: 'gone' }, ({ payload }) => onEvent({ type: 'tokenDelete', id: payload.id }))
-        .subscribe()
-
-      const send = (event: string, payload: object) => channel.send({ type: 'broadcast', event, payload })
+      const shared = acquireChannel(roomId)
+      shared.listeners.add(onEvent)
+      const send = (event: string, payload: object) =>
+        shared.ready.then((ch) => ch.send({ type: 'broadcast', event, payload }))
       const local = (e: RoomEvent) => onEvent(e)
 
       return {
@@ -154,7 +200,7 @@ export function createSupabaseBackend(url: string, anonKey: string): Backend {
           return sb.storage.from('images').getPublicUrl(path).data.publicUrl
         },
         close() {
-          sb.removeChannel(channel)
+          releaseChannel(roomId, onEvent)
         },
       }
     },
